@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aigis-cli-agent"
+version = "0.1.0"
+description = "Aigis CLI Agent: read-only-by-default coding agent with gate, snapshots, rollback, handoff and full-screen TUI"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+  "prompt_toolkit>=3.0,<4",
+  "rich>=13,<17"
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+aigis = "aigis_cli.native_agent.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["aigis_cli*"]
