@@ -26,11 +26,13 @@ from aigis_cli.native_agent.commands import (  # noqa: E402
     cmd_trace_show,
     resolve_session_ref,
 )
+from aigis_cli.native_agent import tts  # noqa: E402
 from aigis_cli.native_agent.events import GATE_DECISION, TOOL_CALL, TOOL_RESULT  # noqa: E402
 from aigis_cli.native_agent.loop import (  # noqa: E402
     NativeAgentConfig,
     NativeAgentSession,
     TurnResult,
+    parse_auto_compact_ratio_text,
     session_root_for,
 )
 from aigis_cli.native_agent.provider import (  # noqa: E402
@@ -112,6 +114,18 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--max-tokens", type=int, default=4096)
     parser.add_argument("--max-steps", type=int, default=20)
+    parser.add_argument(
+        "--context-window",
+        type=int,
+        default=None,
+        help="覆盖模型上下文窗口 token 数；默认按模型名推断（如 [1m] / [128k]）。",
+    )
+    parser.add_argument(
+        "--auto-compact-ratio",
+        type=float,
+        default=None,
+        help="自动压缩上下文比例（0.1–0.95），默认 0.8。",
+    )
     parser.add_argument(
         "--wall-timeout",
         type=float,
@@ -452,6 +466,16 @@ def _run_prompt(
     allow_writes: bool = False,
     interactive: bool = True,
 ) -> tuple[int, TurnResult]:
+    project_root = getattr(session, "project_root", None)
+    if project_root is not None:
+        try:
+            state = session.status() or {}
+            writable = (
+                bool(allow_writes) or state.get("access_mode") == "writable"
+            )
+            tts.announce_turn_started(project_root, writable=writable)
+        except Exception:  # noqa: BLE001 - TTS must never affect the turn
+            pass
     printer.begin_turn()
     try:
         result = session.run_turn(
@@ -464,6 +488,11 @@ def _run_prompt(
         )
     finally:
         printer.end_text()
+        if project_root is not None:
+            try:
+                tts.announce_turn_done(project_root)
+            except Exception:  # noqa: BLE001
+                pass
     ui = Terminal(sys.stderr)
     usage = result.usage_totals
     tokens = f"token 入 {usage.get('input_tokens', 0)} / 出 {usage.get('output_tokens', 0)}"
@@ -610,7 +639,13 @@ def _show_help(ui: Terminal) -> None:
         ("", "/rollback [编号]", "回退变更，建议先查看差异"),
         ("会话", "/sessions", "列出会话编号"),
         ("", "/resume [编号]", "恢复会话"),
-        ("检查", "/status", "查看模式和待确认请求"),
+        ("检查", "/status", "查看模式、上下文、语音和待确认请求"),
+        ("", "/compact [比例]", "查看上下文或设置自动压缩比例（如 80%）"),
+        ("语音", "/tts-on  ·  /tts-off", "开关语音播报（默认关闭；GUI 内优先 GUI 播报）"),
+        ("", "/tts-test  ·  /tts-status", "试听 / 查看音色、语速、音调与播报通道"),
+        ("", "/tts-voice <名字>", "切换音色（xiaoxiao / yunxi / yunyang / yunjian / xiaoyi）"),
+        ("", "/tts-rate <±N%>", "语速，例如 -10%"),
+        ("", "/tts-pitch <±NHz>", "音调，例如 +20Hz"),
         ("", "/trace [编号]", "查看当前或指定会话的轨迹"),
         ("交接", "/handoff", "导出当前会话"),
         ("", "/handoff check", "核对交接文件"),
@@ -631,6 +666,23 @@ def _show_status(ui: Terminal, session: NativeAgentSession, model: str, pending:
             else "写入待确认（/yes 或 /no）"
         )
     ui.line(f"  权限  {access}  ·  " + ui.paint(request, "warn" if pending else "dim"))
+    try:
+        stats = session.context_stats()
+        limit = stats.get("auto_compact_limit", 0)
+        ratio = int(round(float(stats.get("auto_compact_ratio", 0)) * 100))
+        compacted = " · 已压缩" if stats.get("context_compacted") else ""
+        ui.line(
+            f"  上下文  {stats.get('context_tokens_est', 0)} / 自动压缩 {limit} tokens（{ratio}%）{compacted}"
+        )
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        tts_cfg = tts.load_config(tts.state_dir_for(session.project_root))
+        tts_state = "开启" if tts_cfg.get("enabled") else "关闭（默认）"
+        channel = "Aigis GUI 优先" if tts.gui_priority_active() else "CLI TTS"
+        ui.line(f"  语音  播报{tts_state} · 通道 {channel}")
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _run_repl(
@@ -664,6 +716,32 @@ def _run_repl(
             continue
         if text == "/status":
             _show_status(ui, session, provider_config.model, pending_write)
+            continue
+        if text == "/compact" or text.startswith("/compact "):
+            arg = text.split(maxsplit=1)[1].strip() if len(text.split(maxsplit=1)) > 1 else ""
+            if not arg:
+                _show_status(ui, session, provider_config.model, pending_write)
+                continue
+            try:
+                ratio = parse_auto_compact_ratio_text(arg)
+                stats = session.set_auto_compact_ratio(ratio)
+            except ValueError as exc:
+                error(f"/compact: {exc}")
+                continue
+            ui.notice(
+                "自动压缩比例已设为 "
+                f"{int(round(ratio * 100))}% · 上限 {stats.get('auto_compact_limit', 0)} tokens",
+                "ok",
+            )
+            continue
+        head = text.split(None, 1)[0].lower()
+        if head in tts.TTS_COMMANDS:
+            arg = text[len(head):].strip()
+            message, level = tts.handle_command(session.project_root, head, arg)
+            style = {"info": "ok", "warning": "warn", "error": "error"}.get(
+                level, "dim"
+            )
+            ui.notice(message, style)
             continue
         if text == "/sessions":
             cmd_sessions_list(session.project_root)
@@ -909,6 +987,18 @@ def _run_agent(raw_args: list[str]) -> int:
             max_steps=max(1, int(args.max_steps)),
             wall_timeout_seconds=max(0.0, float(args.wall_timeout)),
             provider_profile_id=provider_config.provider_profile_id,
+            context_window=(
+                int(args.context_window)
+                if args.context_window is not None
+                else 200_000
+            ),
+            auto_compact_ratio=(
+                float(args.auto_compact_ratio)
+                if args.auto_compact_ratio is not None
+                else 0.8
+            ),
+            context_window_explicit=args.context_window is not None,
+            auto_compact_ratio_explicit=args.auto_compact_ratio is not None,
         )
         return NativeAgentSession(
             config=config,

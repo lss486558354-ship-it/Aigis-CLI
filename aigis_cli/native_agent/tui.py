@@ -15,6 +15,8 @@ import threading
 import time
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import dataclass, field
+from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable
 
@@ -34,16 +36,20 @@ from prompt_toolkit.layout import (
     FormattedTextControl,
     HSplit,
     Layout,
+    VSplit,
     Window,
 )
+from prompt_toolkit.layout.containers import DynamicContainer
 from prompt_toolkit.styles import Style
 from prompt_toolkit.utils import get_cwidth
-from prompt_toolkit.widgets import TextArea
+from prompt_toolkit.widgets import Frame, TextArea
 from rich.console import Console
 from rich.markdown import Markdown
 from rich.text import Text
 from rich.theme import Theme
 
+from aigis_cli.native_agent import tts
+from aigis_cli.native_agent.loop import parse_auto_compact_ratio_text
 from aigis_cli.native_agent.terminal_ui import (
     brief,
     clean,
@@ -59,6 +65,14 @@ _RICH_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 _COMMANDS: list[tuple[str, str]] = [
     ("/help", "查看命令"),
     ("/status", "查看当前项目、模型和轮次状态"),
+    ("/compact", "查看或设置自动压缩比例（如 80%）"),
+    ("/tts-on", "开启语音播报（默认关闭）"),
+    ("/tts-off", "关闭语音播报"),
+    ("/tts-test", "试听一句语音播报"),
+    ("/tts-status", "查看语音播报状态与播报通道"),
+    ("/tts-voice", "切换语音音色（xiaoxiao 等）"),
+    ("/tts-rate", "设置语速（如 -10%）"),
+    ("/tts-pitch", "设置音调（如 +20Hz）"),
     ("/yes", "批准待处理的写入请求（仅下一轮）"),
     ("/no", "取消待处理的写入请求"),
     ("/changes", "查看变更编号"),
@@ -79,7 +93,13 @@ _HELP_TEXT = """命令速览  ·  直接输入需求，默认只读
         /rollback [编号]    回退变更
   会话  /sessions           列出会话编号
         /resume [编号]      选择会话，latest 恢复最近一次
-  检查  /status             项目、模型、轮次与待确认请求
+  检查  /status             项目、模型、上下文与待确认请求
+        /compact [比例]     查看上下文或设置自动压缩比例（如 80%）
+  语音  /tts-on  /tts-off     开关语音播报（默认关闭；GUI 内优先 GUI 播报）
+        /tts-test  /tts-status 试听 / 查看音色、语速、音调与播报通道
+        /tts-voice <名字>   切换音色（xiaoxiao / yunxi / yunyang / yunjian / xiaoyi）
+        /tts-rate <±N%>     语速，例如 -10%
+        /tts-pitch <±NHz>   音调，例如 +20Hz
         /trace [编号]       查看轨迹
   交接  /handoff            导出当前会话
         /handoff check      核对交接文件
@@ -119,19 +139,102 @@ def _fit(text: str, limit: int, *, tail: bool = False) -> str:
     return "…" + "".join(reversed(chars)) if tail else "".join(chars) + "…"
 
 
+def _fit_middle(text: str, limit: int) -> str:
+    """Clip in the middle, preserving both the root and the project tail."""
+    if limit <= 0:
+        return ""
+    value = clean(text).replace("\n", " ").replace("\t", " ")
+    if get_cwidth(value) <= limit:
+        return value
+    if limit == 1:
+        return "…"
+    room = limit - 1
+    left_room = max(1, min(room - 1, room // 3))
+    right_room = room - left_room
+    left_chars: list[str] = []
+    used = 0
+    for char in value:
+        size = get_cwidth(char)
+        if used + size > left_room:
+            break
+        left_chars.append(char)
+        used += size
+    right_chars: list[str] = []
+    used = 0
+    for char in reversed(value):
+        size = get_cwidth(char)
+        if used + size > right_room:
+            break
+        right_chars.append(char)
+        used += size
+    right = "".join(reversed(right_chars))
+    # Start the retained tail at a separator so it never begins mid-segment.
+    for index, char in enumerate(right):
+        if char in "\\/":
+            if index > 0:
+                right = right[index:]
+            break
+    return "".join(left_chars) + "…" + right
+
+
 def _build_style(monochrome: bool) -> Style:
     accent = "bold" if monochrome else "ansicyan bold"
+    caution = "bold" if monochrome else "ansiyellow bold"
     return Style.from_dict({
         "brand": accent,
         "model": "bold",
-        "pending": "bold" if monochrome else "ansiyellow bold",
+        "pending": caution,
         "pending-key": "bold",
         "prompt": accent,
-        "menu-title": "bold",
+        "menu-title": accent,
         "menu-selected": "reverse bold",
         "menu-command": "bold",
         "status": "",
+        "input-frame": "",
+        "frame": "",
+        "frame.border": "noinherit" if monochrome else "noinherit ansicyan",
+        "input-meta": "",
+        "project-label": "dim",
+        "project-path": "",
+        "input-footer": "",
+        "footer-perm": "bold",
+        "footer-writable": caution,
+        "footer-busy": accent,
+        "footer-context": "",
     })
+
+
+def _format_tokens(value: Any) -> str:
+    try:
+        number = max(0, int(value or 0))
+    except (TypeError, ValueError):
+        number = 0
+    if number >= 1_000_000:
+        text = f"{number / 1_000_000:.1f}M"
+    elif number >= 1_000:
+        text = f"{number / 1_000:.1f}k"
+    else:
+        return str(number)
+    if text.endswith(".0k"):
+        return text[:-3] + "k"
+    if text.endswith(".0M"):
+        return text[:-3] + "M"
+    return text
+
+
+def _format_clock(timestamp: Any) -> str:
+    try:
+        value = float(timestamp)
+    except (TypeError, ValueError):
+        return "—"
+    try:
+        moment = datetime.fromtimestamp(value).astimezone()
+        now = datetime.now().astimezone()
+    except (OSError, OverflowError, ValueError):
+        return "—"
+    if moment.date() == now.date():
+        return moment.strftime("%H:%M:%S")
+    return moment.strftime("%m-%d %H:%M")
 
 
 class SlashCompleter(Completer):
@@ -188,9 +291,23 @@ class _Menu:
             if "--force" in self.flags:
                 heading += "  强制回退"
             count = f"{self.index + 1}/{len(self.items)}"
-            rows.append(("class:menu-title", _fit(f"  {heading}  ·  {count}", width) + "\n"))
+            hint = (
+                "↑↓ 移动  数字定位  Enter 确认  Esc 取消" if self.command
+                else "↑↓ 移动  Tab / Enter 补全  Esc 关闭"
+            )
+            if self.invalid_number:
+                count = f"编号无效，范围 1–{len(self.items)}"
+            label = _fit(f"   {heading}  ·  {count}", width)
+            rows.append(("class:menu-title", label))
+            gap = width - get_cwidth(label) - get_cwidth(hint) - 1
+            if gap >= 2:
+                rows.append(("", " " * gap + hint))
+            rows.append(("", "\n"))
             height -= 1
         start = max(0, min(self.index - height // 2, len(self.items) - height))
+        digits = max(2, len(str(len(self.items))))
+        command_width = max(get_cwidth(name) for name, _ in _COMMANDS)
+        detail_width = max((get_cwidth(item.detail) for item in self.items), default=0)
         for i in range(start, min(start + height, len(self.items))):
             if i > start:
                 rows.append(("", "\n"))
@@ -199,16 +316,18 @@ class _Menu:
             style = "class:menu-selected" if selected else ""
             prefix = " › " if selected else "   "
             if self.command:
-                prefix += f"{i + 1:>2}  "
-            available = max(0, width - len(prefix))
+                prefix += f"{i + 1:>{digits}}  "
+            available = max(0, width - get_cwidth(prefix) - 1)
             if self.command:
-                title_width = max(min(12, available), available - get_cwidth(item.detail) - 2)
+                title_width = max(min(12, available), available - detail_width - 2)
             else:
-                title_width = min(10, available)
+                title_width = min(command_width, available)
             title = _fit(item.title, title_width, tail=self.command in ("/diff", "/rollback"))
             label = prefix + title + " " * (title_width - get_cwidth(title))
             rows.append((style or "class:menu-command", _fit(label, width)))
-            rows.append((style, _fit("  " + item.detail, available - title_width)))
+            detail = _fit("  " + item.detail, available - title_width)
+            padding = available - title_width - get_cwidth(detail)
+            rows.append((style, detail + " " * padding))
         return rows
 
 
@@ -586,7 +705,7 @@ class TranscriptModel:
                     states.append("完成" if result == "ok" else "执行中" if gate else "待检查")
             if meta.get("duration_ms"):
                 states.append(duration(meta["duration_ms"]))
-            status = "  ·  ".join(states)
+            status = " · ".join(states)
             summary = str(meta.get("summary") or meta.get("tool_name") or "工具")
             room = console.width - 6 - get_cwidth(status)
             heading = Text.assemble(
@@ -600,7 +719,7 @@ class TranscriptModel:
             for detail in dict.fromkeys(filter(None, details)):
                 console.print(Text(
                     "    " + _fit(brief(detail, 220), console.width - 4),
-                    style="red" if denied or failed else "dim",
+                    style="red" if denied or failed else "",
                 ))
         elif kind in ("info", "warning", "error"):
             icon, style = {
@@ -687,25 +806,45 @@ def build_header_lines(
     busy: bool,
     pending: dict[str, Any] | None,
     width: int,
+    max_lines: int = 2,
 ) -> tuple[str, str]:
-    """Header content: Aigis, project path, model, current turn status."""
-    project = str(Path(project_root).expanduser())
-    first = " Aigis  " + _fit(project, width - 8, tail=True)
-    if isinstance(turn_index, int) and turn_index > 0:
-        turn_text = f"第 {turn_index} 轮"
-    else:
-        turn_text = "尚未开始"
-    access = "可写" if access_mode == "writable" else "只读"
-    state = "运行中" if busy else "就绪"
-    pending_text = ""
-    if pending is not None:
-        pending_text = " · 写入待批准" if not pending.get("_expired") else " · 写入请求已过期"
-    status = f"{turn_text} · {access} · {state}{pending_text}"
-    if get_cwidth(status) + 5 > width:
-        status = f"{access} {state}{pending_text} {turn_text}"
-    name = _fit(model, width - get_cwidth(status) - 4)
-    second = f" {name}   {status}" if name else f" {status}"
-    return _fit(first, width), _fit(second, width)
+    """Legacy helper: identity line now renders below the input box.
+
+    Kept for API compatibility; returns (identity_line, "").
+    """
+    del project_root, turn_index, access_mode, busy, pending, max_lines
+    return _layout_identity(model, max(1, width - 2)), ""
+
+
+def _fit_project_path(project: str, width: int) -> str:
+    """Single-line bottom project path with a preserved tail on narrow screens."""
+    value = clean(project).replace("\n", " ").replace("\t", " ")
+    inner = max(1, width - 2)
+    label = " 项目  "
+    if inner - get_cwidth(label) >= 8:
+        return label + _fit_middle(value, inner - get_cwidth(label))
+    if inner >= 4:
+        return " " + _fit_middle(value, inner - 1)
+    return _fit_middle(value, inner)
+
+
+def build_project_line(*, project_root: str | Path, width: int) -> str:
+    return _fit_project_path(str(Path(project_root).expanduser()), width)
+
+
+@lru_cache(maxsize=8)
+def _layout_identity(model: str, inner_width: int) -> str:
+    """Bottom identity line: Aigis on the left, model on the right."""
+    brand = " Aigis"
+    name = _fit(model, max(1, inner_width - 9))
+    gap = max(2, inner_width - 6 - get_cwidth(name) - 1)
+    return _fit(brand + " " * gap + name, inner_width)
+
+
+@lru_cache(maxsize=8)
+def _layout_header(project: str, model: str, width: int, max_lines: int) -> tuple[str, str]:
+    del project, max_lines
+    return _layout_identity(model, max(1, width - 2)), ""
 
 
 def pending_lines(
@@ -725,14 +864,17 @@ def pending_lines(
     action = " · ".join(filter(None, (tools, targets)))
     prefix = f" ! {label}  "
     if action:
-        prefix += _fit(action, max(10, (width - get_cwidth(prefix)) * 2 // 3)) + " · "
+        room = width - get_cwidth(prefix)
+        if room < 24:
+            action = targets or tools
+        prefix += _fit(action, max(1, room * 2 // 3), tail=room < 24) + " · "
     first = prefix + reason
     if expired:
         second = "   /no 清除  ·  当前只读，请重新发起请求"
     else:
         second = "   /yes 仅批准下一轮写入  ·  /no 保持只读"
     if width < get_cwidth(second):
-        second = " /no 清除" if expired else " /yes 下一轮  /no 拒绝"
+        second = "   /no 清除  ·  当前只读" if expired else "   /yes 仅下一轮  /no 拒绝"
     return _fit(first, width), _fit(second, width)
 
 
@@ -760,6 +902,7 @@ class AigisTui:
         self._app: Application | None = None
         self._scroll_offset = 0
         self._usage = {"input_tokens": 0, "output_tokens": 0}
+        self._last_turn: dict[str, Any] | None = self._load_last_turn(self.session)
         self._menu: _Menu | None = None
         self._completer = SlashCompleter()
         history_path = Path.home() / ".aigis" / "cli_history"
@@ -780,33 +923,60 @@ class AigisTui:
         )
         self.input_area.buffer.on_text_changed += self._refresh_completions
         self.input_area.buffer.on_cursor_position_changed += self._cursor_moved
-        self.header_window = Window(
-            FormattedTextControl(self._render_header, focusable=False),
-            height=2,
-            style="class:header",
-            wrap_lines=False,
-        )
         self.transcript_window = Window(
             FormattedTextControl(self._render_transcript, focusable=False),
             wrap_lines=False,
             style="class:transcript",
-            height=Dimension(min=1, weight=1),
+            height=Dimension(min=0, weight=1),
             always_hide_cursor=True,
         )
         self.pending_window = ConditionalContainer(
             Window(
                 FormattedTextControl(self._render_pending, focusable=False),
                 height=2,
-                style="class:pending",
                 wrap_lines=False,
             ),
             filter=Condition(lambda: self.model.pending is not None),
         )
-        self.status_window = Window(
-            FormattedTextControl(self._render_status, focusable=False),
+        self.last_turn_window = Window(
+            FormattedTextControl(self._render_last_turn, focusable=False),
             height=1,
-            style="class:status",
+            style="class:input-meta",
             wrap_lines=False,
+        )
+        self.input_footer_window = Window(
+            FormattedTextControl(self._render_input_footer, focusable=False),
+            height=lambda: Dimension.exact(self._footer_height()),
+            style="class:input-footer",
+            wrap_lines=False,
+        )
+        self.identity_window = Window(
+            FormattedTextControl(self._render_identity, focusable=False),
+            height=lambda: Dimension.exact(self._identity_height()),
+            style="class:input-meta",
+            wrap_lines=False,
+        )
+        self.project_window = Window(
+            FormattedTextControl(self._render_project, focusable=False),
+            height=1,
+            style="class:project-path",
+            wrap_lines=False,
+        )
+        editor = HSplit([
+            self.last_turn_window,
+            self.input_area,
+            self.input_footer_window,
+            self.identity_window,
+            self.project_window,
+        ])
+        self.input_frame = Frame(body=editor, style="class:input-frame")
+        compact_frame = VSplit([
+            Window(width=1, char="│", style="class:frame.border"),
+            editor,
+            Window(width=1, char="│", style="class:frame.border"),
+        ])
+        responsive_frame = DynamicContainer(
+            lambda: self.input_frame if self._border_height() else compact_frame
         )
         popup = ConditionalContainer(
             Window(FormattedTextControl(self._render_menu), wrap_lines=False,
@@ -822,11 +992,9 @@ class AigisTui:
         self._layout = Layout(
             HSplit(
                 [
-                    self.header_window,
                     self.body,
                     self.pending_window,
-                    self.input_area,
-                    self.status_window,
+                    responsive_frame,
                 ]
             ),
             focused_element=self.input_area,
@@ -991,15 +1159,61 @@ class AigisTui:
 
     # -- render callbacks ---------------------------------------------------
 
+    def _footer_height(self) -> int:
+        return 2 if self._current_size()[0] < 72 else 1
+
+    def _pending_height(self) -> int:
+        return 2 if self.model.pending is not None else 0
+
+    def _identity_height(self) -> int:
+        return 1
+
+    def _project_height(self) -> int:
+        return 1
+
+    def _border_height(self) -> int:
+        # Transcript/menu, last turn, input, footer, identity and project line.
+        rows = self._current_size()[1]
+        return (
+            2
+            if rows
+            >= 7 + self._pending_height() + self._footer_height()
+            else 0
+        )
+
+    def _header_lines(self) -> tuple[str, str]:
+        return build_header_lines(
+            project_root=self.project_root,
+            model=str(self.provider_config.model),
+            turn_index=None,
+            access_mode="",
+            busy=False,
+            pending=None,
+            width=self._current_size()[0],
+        )
+
+    def _header_height(self) -> int:
+        return 0
+
+    def _editor_and_body_height(self) -> int:
+        rows = self._current_size()[1]
+        return (
+            rows - self._pending_height()
+            - self._border_height() - self._footer_height() - 1  # Last turn.
+            - self._identity_height() - self._project_height()
+        )
+
     def _input_height(self) -> int:
-        width, rows = self._current_size()
-        cells = max(1, width - 3)
-        lines = sum(1 + get_cwidth(line) // cells for line in self.input_area.text.split("\n"))
-        return max(1, min(4, lines, rows - 4 - (2 if self.model.pending else 0)))
+        width, _ = self._current_size()
+        cells = max(1, width - 5)
+        lines = sum(
+            1 + get_cwidth(line) // cells
+            for line in self.input_area.text.split("\n")
+        )
+        return max(1, min(4, lines, self._editor_and_body_height() - 1))
 
     def _body_height(self) -> int:
-        _, rows = self._current_size()
-        return max(1, rows - 3 - self._input_height() - (2 if self.model.pending else 0))
+        return max(0, self._editor_and_body_height() - self._input_height())
 
     def _menu_height(self) -> int:
         return min(8, self._body_height(), len(self._menu.items) + 1) if self._menu else 0
@@ -1009,34 +1223,144 @@ class AigisTui:
             return FormattedText([])
         return self._menu.render(self._current_size()[0], self._menu_height())
 
-    def _render_header(self) -> FormattedText:
+    def _load_last_turn(self, session: Any) -> dict[str, Any] | None:
+        try:
+            from aigis_cli.native_agent.events import load_events
+
+            path = getattr(session, "trajectory_path", None)
+            if path is None:
+                return None
+            events = load_events(path)
+        except Exception:  # noqa: BLE001 - header metadata is best effort
+            return None
+        for event in reversed(events):
+            if event.get("type") != "turn_ended":
+                continue
+            data = event.get("data") if isinstance(event.get("data"), dict) else {}
+            result = data.get("result") if isinstance(data.get("result"), dict) else {}
+            completed_at: float | None = None
+            ts = event.get("ts")
+            if isinstance(ts, str):
+                try:
+                    completed_at = datetime.fromisoformat(
+                        ts.replace("Z", "+00:00")
+                    ).timestamp()
+                except ValueError:
+                    completed_at = None
+            return {
+                "turn_index": int(result.get("turn_index") or 0),
+                "duration_ms": float(result.get("duration_ms") or 0.0),
+                "completed_at": completed_at,
+            }
+        return None
+
+    def _render_last_turn(self) -> FormattedText:
         width, _ = self._current_size()
+        inner = max(1, width - 2)
+        last = self._last_turn
+        if last:
+            number = int(last.get("turn_index") or 0)
+            clock = _format_clock(last.get("completed_at"))
+            elapsed = duration(float(last.get("duration_ms") or 0))
+            text = f" 上一轮 #{number}  ·  完成 {clock}  ·  用时 {elapsed}"
+            if get_cwidth(text) > inner:
+                text = f" 上一轮 #{number}  {clock}  {elapsed}"
+            if get_cwidth(text) > inner:
+                text = f" #{number}  {clock}  {elapsed}"
+        else:
+            text = " 上一轮  ·  尚无完成记录"
+        return FormattedText([("class:input-meta", _fit(text, inner))])
+
+    def _render_input_footer(self) -> FormattedText:
+        width, _ = self._current_size()
+        inner = max(1, width - 2)
         with self._lock:
             state = self.session.status() or {}
             turn = state.get("turn_index")
             access = str(state.get("access_mode") or "read_only")
             busy = self._busy
             pending = self.model.pending
-        if pending is not None:
-            pending = dict(pending)
-            pending["_expired"] = time.time() >= float(pending.get("expires_at") or 0)
-        first, second = build_header_lines(
-            project_root=self.project_root,
-            model=str(self.provider_config.model),
-            turn_index=turn if isinstance(turn, int) else None,
-            access_mode=access,
-            busy=busy,
-            pending=pending,
-            width=width,
+        try:
+            stats = self.session.context_stats()
+        except Exception:  # noqa: BLE001 - context metadata is best effort
+            stats = {}
+        turn_text = (
+            f"第 {turn} 轮" if isinstance(turn, int) and turn > 0 else "尚未开始"
         )
-        return FormattedText(
-            [
-                ("class:brand", first[:6]),
-                ("", first[6:] + "\n"),
-                ("class:model", second.partition("   ")[0]),
-                ("", "".join(second.partition("   ")[1:])),
-            ]
+        access_text = "可写" if access == "writable" else "只读"
+        if busy:
+            state_text = "运行中"
+            state_style = "class:footer-busy"
+        elif pending is not None and time.time() < float(
+            pending.get("expires_at") or 0
+        ):
+            state_text = "待批准"
+            state_style = "class:pending"
+        else:
+            state_text = "就绪"
+            state_style = ""
+        perm_style = "class:footer-writable" if access == "writable" else "class:footer-perm"
+        sep = " · "
+        if get_cwidth(f" {turn_text}{sep}{access_text}{sep}{state_text}") > inner:
+            sep = " "
+        turn_room = inner - get_cwidth(f" {sep}{access_text}{sep}{state_text}")
+        left = FormattedText([
+            ("", " " + _fit(turn_text, turn_room) + sep),
+            (perm_style, access_text),
+            ("", sep),
+            (state_style, state_text),
+        ])
+        stacked = self._footer_height() == 2
+        used = 0 if stacked else sum(get_cwidth(value) for _, value in left)
+        room = inner - used - (1 if stacked else 3)
+        ctx = _format_tokens(stats.get("context_tokens_est"))
+        limit = _format_tokens(stats.get("auto_compact_limit"))
+        ratio = f"{round(float(stats.get('auto_compact_ratio') or 0) * 100)}%"
+        marker = " 已压缩" if stats.get("context_compacted") else ""
+        formats = (
+            f"上下文 {ctx} / 自动压缩 {limit} ({ratio}){marker}",
+            f"上下文 {ctx}/{limit} · 压缩 {ratio}{marker}",
+            f"上下文 {ctx}/{limit} 压缩{ratio}{marker}",
+            f"上下文 {ctx}/{limit} {ratio}{marker}",
+            f"上下文{ctx}/{limit} {ratio}{marker.strip()}",
+            f"{ctx}/{limit} {ratio}{marker}",
         )
+        right = next((value for value in formats if get_cwidth(value) <= room), formats[-1])
+        if not stats:
+            right = "上下文 暂不可用"
+        right = _fit(right, room)
+        gap = max(0, inner - used - get_cwidth(right) - 1)
+        left.append(("", ("\n" if stacked else "") + " " * gap))
+        left.append(("class:footer-context", right + " "))
+        return left
+
+    def _render_identity(self) -> FormattedText:
+        width, _ = self._current_size()
+        inner = max(1, width - 2)
+        line = _layout_identity(str(self.provider_config.model), inner)
+        brand = line[:6] if line.startswith(" Aigis") else ""
+        result = FormattedText([])
+        if brand:
+            result.append(("class:brand", brand))
+        result.append(("class:model", line[len(brand):]))
+        return result
+
+    def _render_header(self) -> FormattedText:
+        # Header moved into the bottom identity line; kept as an empty alias.
+        return FormattedText([])
+
+    def _render_project(self) -> FormattedText:
+        width, _ = self._current_size()
+        inner = max(1, width - 2)
+        line = _fit_project_path(str(self.project_root), width)
+        label_width = get_cwidth(" 项目  ") if line.startswith(" 项目  ") else 1
+        label = line[:label_width] if line.startswith(" 项目  ") else ""
+        path = line[label_width:] if label else line
+        result = FormattedText([])
+        if label:
+            result.append(("class:project-label", label))
+        result.append(("class:project-path", _fit(path, max(0, inner - get_cwidth(label)))))
+        return result
 
     def _current_size(self) -> tuple[int, int]:
         if self._app is not None:
@@ -1056,8 +1380,8 @@ class AigisTui:
         if not lines:
             lines = [
                 "",
-                "  输入需求开始对话，或输入 / 选择命令。",
-                "  默认只读。写入前会请你确认。",
+                _fit(" 输入需求，或按 / 选择命令", width - 2),
+                _fit(" 默认只读，写入前会请你确认", width - 2),
             ]
         max_offset = max(0, len(lines) - available)
         offset = min(max(0, self._scroll_offset), max_offset)
@@ -1076,12 +1400,11 @@ class AigisTui:
         if lines is None:
             return FormattedText([])
         first, second = lines
-        return FormattedText(
-            [
-                ("class:pending", first + "\n"),
-                ("class:pending-key", second),
-            ]
-        )
+        label, sep, detail = first.partition("  ")
+        result = FormattedText([("class:pending", label), ("", sep + detail + "\n")])
+        for part in re.split(r"(/yes|/no)", second):
+            result.append(("class:pending-key" if part in ("/yes", "/no") else "", part))
+        return result
 
     def _render_status(self) -> FormattedText:
         width, _ = self._current_size()
@@ -1257,7 +1580,61 @@ class AigisTui:
                 f"状态  {turn_text} · {access} · {'运行中' if self._busy else '就绪'}",
                 f"请求  {pending_text}",
             ]
-            self.model.add_command("\n".join(lines))
+            try:
+                stats = self.session.context_stats()
+                ratio = int(round(float(stats.get("auto_compact_ratio") or 0) * 100))
+                compacted = " · 已压缩" if stats.get("context_compacted") else ""
+                lines.append(
+                    f"上下文  {_format_tokens(stats.get('context_tokens_est'))} / "
+                    f"自动压缩 {_format_tokens(stats.get('auto_compact_limit'))}"
+                    f"（{ratio}%）{compacted}"
+                )
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                tts_cfg = tts.load_config(tts.state_dir_for(self.project_root))
+                tts_state = "开启" if tts_cfg.get("enabled") else "关闭（默认）"
+                channel = (
+                    "Aigis GUI 优先" if tts.gui_priority_active() else "CLI TTS"
+                )
+                lines.append(f"语音  播报{tts_state} · 通道 {channel}")
+            except Exception:  # noqa: BLE001
+                pass
+            self.model.add_command(chr(10).join(lines))
+            return
+        if head == "/compact":
+            if not rest:
+                try:
+                    stats = self.session.context_stats()
+                except Exception as exc:  # noqa: BLE001
+                    self.model.add_system(f"/compact: {exc}", "error")
+                    return
+                ratio = int(round(float(stats.get("auto_compact_ratio") or 0.0) * 100))
+                compacted = "已压缩" if stats.get("context_compacted") else "未压缩"
+                lines = [
+                    f"上下文  {_format_tokens(stats.get('context_tokens_est'))} / "
+                    f"{stats.get('context_window', 0)} tokens",
+                    f"自动压缩  {ratio}% · 上限 "
+                    f"{_format_tokens(stats.get('auto_compact_limit'))} tokens",
+                    f"状态  {compacted} · 消息 {stats.get('message_count', 0)} 条",
+                ]
+                self.model.add_command(chr(10).join(lines))
+                return
+            try:
+                ratio = parse_auto_compact_ratio_text(rest)
+                stats = self.session.set_auto_compact_ratio(ratio)
+            except ValueError as exc:
+                self.model.add_system(f"/compact: {exc}", "error")
+                return
+            self.model.add_system(
+                f"自动压缩比例已设为 {int(round(ratio * 100))}% · 上限 "
+                f"{_format_tokens(stats.get('auto_compact_limit'))} tokens",
+                "info",
+            )
+            return
+        if head in tts.TTS_COMMANDS:
+            message, level = tts.handle_command(self.project_root, head, rest)
+            self.model.add_system(message, level)
             return
         if head in ("/yes", "/continue-writes"):
             pending = self.model.pending
@@ -1320,6 +1697,7 @@ class AigisTui:
             self.model.set_pending(None)
             self.model.clear()
             self.model.hydrate_session(new_session)
+            self._last_turn = self._load_last_turn(new_session)
             self.model.add_system("已切换会话，默认只读。", "info")
             return
         if head == "/sessions":
@@ -1448,6 +1826,17 @@ class AigisTui:
         except Exception:
             pass
         session = self.session
+        try:
+            state = session.status() or {}
+            writable = bool(allow_writes) or state.get("access_mode") == "writable"
+            turn = state.get("turn_index")
+            tts.announce_turn_started(
+                session.project_root,
+                writable=writable,
+                turn=turn if isinstance(turn, int) else None,
+            )
+        except Exception:
+            pass
         action_filter = _ActionFilter()
 
         def on_text(chunk: str) -> None:
@@ -1490,6 +1879,11 @@ class AigisTui:
                     self.model.append_assistant(tail)
                 self.model.finish_assistant()
                 if result is not None:
+                    self._last_turn = {
+                        "turn_index": int(getattr(result, "turn_index", 0) or 0),
+                        "duration_ms": float(getattr(result, "duration_ms", 0.0) or 0.0),
+                        "completed_at": time.time(),
+                    }
                     self.model.add_turn_footer(result)
                     usage = result.usage_totals or {}
                     self._usage["input_tokens"] += int(usage.get("input_tokens", 0) or 0)
@@ -1501,6 +1895,10 @@ class AigisTui:
                         self.model.add_system(result.error, "error")
                 else:
                     self.model.add_system(error_text or "运行失败。", "error")
+                try:
+                    tts.announce_turn_done(session.project_root)
+                except Exception:
+                    pass
                 self._busy = False
                 self._invalidate()
 

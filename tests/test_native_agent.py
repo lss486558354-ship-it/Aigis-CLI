@@ -2199,8 +2199,105 @@ class NativeAgentTestCase(unittest.TestCase):
         self.assertEqual(caught.exception.retry_count, 0)
 
 
+    def test_context_auto_compaction_and_ratio_command(self) -> None:
+        from types import SimpleNamespace
+        from prompt_toolkit.formatted_text import fragment_list_to_text
+        from aigis_cli.native_agent import tui as tui_mod
+        from aigis_cli.native_agent.loop import parse_auto_compact_ratio_text
+
+        session, provider = self.make_session(
+            [
+                response(
+                    [{"type": "text", "text": "first answer"}],
+                    deltas=[("text", "first answer")],
+                ),
+                response(
+                    [{"type": "text", "text": "second answer"}],
+                    deltas=[("text", "second answer")],
+                ),
+            ],
+            session_id="context-compact",
+            context_window=4096,
+            auto_compact_ratio=0.1,
+        )
+        session.run_turn("first question")
+        first_stats = session.context_stats()
+        self.assertEqual(first_stats["auto_compact_limit"], 409)
+        session.run_turn("second question")
+        self.assertGreaterEqual(len(provider.requests), 2)
+        second_messages = provider.requests[1]["messages"]
+        self.assertLess(len(second_messages), 3)
+        combined = str(second_messages[0].get("content"))
+        self.assertIn("Aigis 上下文压缩摘要", combined)
+        self.assertIn("second question", combined)
+        stats = session.context_stats()
+        self.assertTrue(stats["context_compacted"])
+        self.assertEqual(stats["last_compaction"]["dropped_messages"], 2)
+        event_types = [event["type"] for event in self.events(session)]
+        self.assertIn("context_compacted", event_types)
+
+        self.assertEqual(parse_auto_compact_ratio_text("80%"), 0.8)
+        self.assertEqual(parse_auto_compact_ratio_text("0.75"), 0.75)
+        with self.assertRaises(ValueError):
+            parse_auto_compact_ratio_text("invalid")
+        with self.assertRaises(ValueError):
+            session.set_auto_compact_ratio(0.05)
+        changed = session.set_auto_compact_ratio(0.5)
+        self.assertEqual(changed["auto_compact_ratio"], 0.5)
+        self.assertEqual(changed["auto_compact_limit"], 2048)
+        meta = json.loads(session.meta_path.read_text(encoding="utf-8"))
+        self.assertEqual(meta["auto_compact_ratio"], 0.5)
+        resumed = self._track(
+            NativeAgentSession(
+                config=NativeAgentConfig(
+                    project_root=self.project,
+                    session_id="context-compact",
+                    model="fake-model",
+                ),
+                provider=FakeProvider([]),
+            )
+        )
+        self.assertEqual(resumed.config.auto_compact_ratio, 0.5)
+
+        ui = tui_mod.AigisTui(
+            session_holder={"session": session},
+            session_factory=lambda sid: session,
+            provider_config=SimpleNamespace(model="fake-model"),
+            project_root=self.project,
+            monochrome=True,
+        )
+        ui._handle_line("/compact")
+        output = ui.model.plain_text(100)
+        self.assertIn("自动压缩", output)
+        self.assertIn("上限", output)
+        ui._handle_line("/compact 75%")
+        self.assertEqual(session.config.auto_compact_ratio, 0.75)
+        self.assertIn("75%", ui.model.plain_text(100))
+
+    def test_context_window_inferred_from_real_model_name(self) -> None:
+        from aigis_cli.native_agent.loop import infer_model_context_window
+
+        self.assertEqual(infer_model_context_window("deepseek-flash[1m]"), 1_000_000)
+        self.assertEqual(infer_model_context_window("deepseek-chat[128k]"), 128_000)
+        self.assertEqual(infer_model_context_window("claude-sonnet-4-5"), 200_000)
+        self.assertIsNone(infer_model_context_window("unknown-model"))
+        session = self._track(
+            NativeAgentSession(
+                config=NativeAgentConfig(
+                    project_root=self.project,
+                    session_id="real-context",
+                    model="deepseek-flash[1m]",
+                ),
+                provider=FakeProvider([]),
+            )
+        )
+        stats = session.context_stats()
+        self.assertEqual(stats["context_window"], 1_000_000)
+        self.assertEqual(stats["auto_compact_limit"], 800_000)
+
     def test_tui_header_transcript_and_pending_render(self) -> None:
         from types import SimpleNamespace
+        from prompt_toolkit.formatted_text import fragment_list_to_text
         from aigis_cli.native_agent import tui as tui_mod
 
         first, second = tui_mod.build_header_lines(
@@ -2214,13 +2311,48 @@ class NativeAgentTestCase(unittest.TestCase):
         )
         header = first + chr(10) + second
         self.assertIn("Aigis", header)
-        self.assertIn(str(self.project), header)
         self.assertIn("deepseek-flash", header)
-        self.assertIn("第 3 轮", header)
-        self.assertIn("只读", header)
-        self.assertIn("就绪", header)
-        self.assertIn("写入待批准", header)
+        self.assertNotIn(str(self.project), header)
+        self.assertNotIn("第 3 轮", header)
+        self.assertNotIn("写入待批准", header)
         self.assertNotIn("原生 Agent", header)
+        self.assertEqual(second, "")
+        project_line = tui_mod.build_project_line(project_root=self.project, width=100)
+        self.assertIn("项目", project_line)
+        self.assertIn(str(self.project), project_line)
+        self.assertNotIn(chr(10), project_line)
+
+        ui = self._make_tui()
+        self.assertIn("尚无完成记录", fragment_list_to_text(ui._render_last_turn()))
+        ui._last_turn = {
+            "turn_index": 3,
+            "duration_ms": 1240,
+            "completed_at": time.time(),
+        }
+        with patch.object(ui, "_current_size", return_value=(100, 24)):
+            last_turn = fragment_list_to_text(ui._render_last_turn())
+            footer = fragment_list_to_text(ui._render_input_footer())
+        for fragment in ("上一轮 #3", "完成", "用时 1.2 s"):
+            self.assertIn(fragment, last_turn)
+        for fragment in ("第 5 轮", "只读", "就绪", "上下文", "自动压缩", "80%"):
+            self.assertIn(fragment, footer)
+        with patch.object(ui, "_current_size", return_value=(32, 24)):
+            ui.project_root = Path("D:/workspace") / ("中文目录" * 5) / "项目"
+            identity = fragment_list_to_text(ui._render_identity()).splitlines()
+            self.assertEqual(len(identity), 1)
+            self.assertIn("Aigis", identity[0])
+            self.assertNotIn("项目", identity[0])
+            self.assertLessEqual(tui_mod.get_cwidth(identity[0]), 30)
+            project = fragment_list_to_text(ui._render_project()).splitlines()
+            self.assertEqual(len(project), 1)
+            self.assertIn("项目", project[0])
+            self.assertIn("…", project[0])
+            self.assertTrue(project[0].endswith("项目"))
+            self.assertLessEqual(tui_mod.get_cwidth(project[0]), 30)
+            last_turn = fragment_list_to_text(ui._render_last_turn())
+            self.assertIn("#3", last_turn)
+            self.assertIn(tui_mod._format_clock(ui._last_turn["completed_at"]), last_turn)
+            self.assertIn("1.2 s", last_turn)
 
         pending = {
             "reason": "更新 hello.txt",
@@ -2299,6 +2431,14 @@ class NativeAgentTestCase(unittest.TestCase):
         session = SimpleNamespace(
             project_root=self.project, session_id="current",
             status=lambda: {"turn_index": 5, "access_mode": "read_only"},
+            context_stats=lambda: {
+                "context_tokens_est": 12345,
+                "context_window": 200000,
+                "auto_compact_ratio": 0.8,
+                "auto_compact_limit": 160000,
+                "context_compacted": False,
+                "message_count": 4,
+            },
         )
         with patch.object(Path, "home", return_value=self.base):
             return tui.AigisTui(
@@ -2393,6 +2533,7 @@ class NativeAgentTestCase(unittest.TestCase):
 
     def test_tui_change_picker_defers_rollback_and_keeps_flags(self) -> None:
         from aigis_cli.native_agent import commands
+        from prompt_toolkit.formatted_text import fragment_list_to_text
 
         ui = self._make_tui()
         changes = [
@@ -2411,6 +2552,10 @@ class NativeAgentTestCase(unittest.TestCase):
             ui._menu.number("9")
             ui._accept_menu()
             self.assertTrue(ui._menu.invalid_number)
+            with patch.object(ui, "_current_size", return_value=(80, 24)):
+                picker = fragment_list_to_text(ui._render_menu())
+                self.assertIn("编号无效", picker)
+                self.assertIn("强制回退", picker)
             ui._menu.number("2")
             rollback.assert_not_called()
             changes.reverse()
@@ -2449,16 +2594,64 @@ class NativeAgentTestCase(unittest.TestCase):
         ui.project_root = self.project / ("目录" * 50) / "项目"
         ui.model.set_pending(dict(expires_at=time.time() + 600, reason="写入" * 80))
         ui.input_area.buffer.document = Document("/", 1)
-        for width, rows in ((80, 24), (120, 24), (32, 8)):
+        stats = ui.session.context_stats()
+        stats["context_compacted"] = True
+        ui.session.context_stats = lambda: stats
+        for width, rows in ((80, 24), (120, 24), (32, 24), (32, 8)):
             with patch.object(ui, "_current_size", return_value=(width, rows)):
-                for render in (ui._render_header, ui._render_menu, ui._render_pending, ui._render_status):
+                for render in (
+                    ui._render_identity,
+                    ui._render_menu,
+                    ui._render_pending,
+                    ui._render_last_turn,
+                    ui._render_input_footer,
+                    ui._render_project,
+                    ui._render_status,
+                ):
                     lines = fragment_list_to_text(render()).splitlines()
                     self.assertTrue(all(get_cwidth(line) <= width for line in lines), lines)
-                header = fragment_list_to_text(ui._render_header())
-                self.assertIn("项目", header)
-                self.assertIn("写入待批准", header)
-                self.assertLessEqual(ui._menu_height() + ui._input_height() + 5, rows)
-                self.assertIn("›", fragment_list_to_text(ui._render_menu()))
+                identity = fragment_list_to_text(ui._render_identity())
+                self.assertEqual(len(identity.splitlines()), 1)
+                self.assertIn("Aigis", identity)
+                self.assertIn("模型", identity)
+                self.assertNotIn("项目", identity)
+                self.assertNotIn("写入待批准", identity)
+                self.assertLessEqual(get_cwidth(identity), width - 2)
+                project = fragment_list_to_text(ui._render_project())
+                self.assertEqual(len(project.splitlines()), 1)
+                self.assertIn("项目", project)
+                self.assertIn("…", project)
+                self.assertTrue(project.rstrip().endswith("项目"))
+                self.assertLessEqual(get_cwidth(project), width - 2)
+                footer = fragment_list_to_text(ui._render_input_footer())
+                for part in ("第 5 轮", "只读", "待批准", "上下文", "12.3k", "160k", "80%", "已压缩"):
+                    self.assertIn(part, footer)
+                self.assertEqual(len(footer.splitlines()), 2 if width == 32 else 1)
+                self.assertEqual(get_cwidth(footer.splitlines()[-1]), width - 2)
+                self.assertLessEqual(get_cwidth(fragment_list_to_text(ui._render_last_turn())), width - 2)
+                pending = fragment_list_to_text(ui._render_pending())
+                self.assertIn("/yes", pending)
+                self.assertIn("/no", pending)
+                occupied = (
+                    len(identity.splitlines()) + len(pending.splitlines()) + ui._border_height()
+                    + 1 + ui._input_height() + len(footer.splitlines())
+                    + len(project.splitlines()) + ui._body_height()
+                )
+                self.assertEqual(occupied, rows)
+                self.assertLessEqual(ui._menu_height(), ui._body_height())
+                if ui._body_height() > 0:
+                    self.assertIn("›", fragment_list_to_text(ui._render_menu()))
+        ui._busy = True
+        ui.session.status = lambda: {"turn_index": 6, "access_mode": "writable"}
+        stats.update(context_tokens_est=123400, auto_compact_limit=160400)
+        with patch.object(ui, "_current_size", return_value=(32, 8)):
+            footer = fragment_list_to_text(ui._render_input_footer())
+            self.assertEqual(get_cwidth(footer.splitlines()[-1]), 30)
+            for part in ("上下文", "123.4k", "160.4k", "80%", "已压缩"):
+                self.assertIn(part, footer)
+            self.assertIn("可写", footer)
+            self.assertIn("运行中", footer)
+            self.assertNotIn("待批准", footer)
         ui.model.add_tool_call({"tool_name": "Write", "tool_use_id": "t"})
         ui.model.update_gate({"tool_use_id": "t", "decision": "deny", "aigisCode": "read_only_turn"})
         ui.model.render_lines(80, monochrome=False)
@@ -2547,9 +2740,14 @@ class NativeAgentTestCase(unittest.TestCase):
             project_root=self.project,
             monochrome=True,
         )
-        tui._handle_line("读取 a.txt")
-        self.assertIsNotNone(tui._worker)
-        tui._worker.join(timeout=3)
+        with patch.object(tui_mod.tts, "announce_turn_started") as started, patch.object(
+            tui_mod.tts, "announce_turn_done"
+        ) as done:
+            tui._handle_line("读取 a.txt")
+            self.assertIsNotNone(tui._worker)
+            tui._worker.join(timeout=3)
+            started.assert_called_once()
+            done.assert_called_once()
         self.assertFalse(tui._busy)
         self.assertEqual(seen["text"], "读取 a.txt")
         self.assertFalse(seen["allow_writes"])
@@ -2557,6 +2755,9 @@ class NativeAgentTestCase(unittest.TestCase):
         self.assertIsNotNone(tui.model.pending)
         self.assertEqual(tui.model.pending["reason"], "更新 a.txt")
         self.assertEqual(tui.model.pending["denied_tools"], ["Write"])
+        self.assertEqual(tui._last_turn["turn_index"], 1)
+        self.assertEqual(tui._last_turn["duration_ms"], 20)
+        self.assertIsNotNone(tui._last_turn["completed_at"])
         rendered = tui.model.plain_text(100)
         for fragment in (
             "读取 a.txt",
@@ -2569,6 +2770,149 @@ class NativeAgentTestCase(unittest.TestCase):
         ):
             self.assertIn(fragment, rendered)
         self.assertNotIn("原生 Agent", rendered)
+
+    def test_tts_defaults_commands_and_cli_mode(self) -> None:
+        from aigis_cli.native_agent import tts
+
+        sdir = tts.state_dir_for(self.project)
+        self.assertEqual(sdir, self.project.resolve() / ".aigis")
+        self.assertFalse(tts.load_config(sdir)["enabled"])
+        for clip in ("start_readonly", "start_writable", "done", "num_60"):
+            self.assertTrue(tts.clip_path(clip).is_file(), clip)
+        clean_env = {"AIGIS_GUI": "", "AIGIS_TERMINAL": "", "AIGIS_TTS_FORCE_CLI": ""}
+        with patch.dict(os.environ, clean_env):
+            with patch.object(tts, "speak_parts") as parts, patch.object(tts, "speak") as speak:
+                self.assertFalse(tts.announce_turn_started(self.project, writable=True))
+                self.assertFalse(tts.announce_turn_done(self.project))
+                parts.assert_not_called()
+                speak.assert_not_called()
+                msg, level = tts.handle_command(self.project, "/tts-test", "")
+                self.assertEqual(level, "warning")
+                speak.assert_not_called()
+
+                msg, level = tts.handle_command(self.project, "/tts-on", "")
+                self.assertEqual(level, "info")
+                self.assertTrue(tts.load_config(sdir)["enabled"])
+                msg, level = tts.handle_command(self.project, "/tts-status", "")
+                self.assertIn("开启", msg)
+                self.assertIn("CLI TTS", msg)
+                self.assertIn("xiaoxiao", tts.handle_command(self.project, "/tts-voice", "")[0])
+                msg, level = tts.handle_command(self.project, "/tts-voice", "yunxi")
+                self.assertEqual(level, "info")
+                self.assertEqual(tts.load_config(sdir)["voice"], tts.VOICES["yunxi"])
+                self.assertEqual(tts.handle_command(self.project, "/tts-rate", "75%")[1], "error")
+                self.assertEqual(tts.handle_command(self.project, "/tts-voice", "bogus")[1], "error")
+                msg, _ = tts.handle_command(self.project, "/tts-rate", "-10%")
+                self.assertIn("-10%", msg)
+                msg, _ = tts.handle_command(self.project, "/tts-pitch", "5Hz")
+                self.assertIn("+5Hz", msg)
+                self.assertEqual(tts.load_config(sdir)["rate"], "-10%")
+                self.assertEqual(tts.load_config(sdir)["pitch"], "+5Hz")
+
+                # Non-default voice/rate/pitch cannot use default clips: full sentence.
+                self.assertTrue(tts.announce_turn_started(self.project, writable=False))
+                self.assertIn("开始任务", speak.call_args.args[0])
+                self.assertTrue(tts.announce_turn_done(self.project))
+                self.assertIn("本轮任务结束", speak.call_args.args[0])
+
+                tts.handle_command(self.project, "/tts-voice", "xiaoxiao")
+                tts.handle_command(self.project, "/tts-rate", "-5%")
+                tts.handle_command(self.project, "/tts-pitch", "+0Hz")
+                parts.reset_mock()
+                speak.reset_mock()
+                self.assertTrue(tts.announce_turn_started(self.project, writable=False))
+                called_parts = parts.call_args.args[0]
+                self.assertEqual(called_parts[0]["text"], tts._project_name(sdir))
+                self.assertEqual(called_parts[1], {"kind": "clip", "name": "start_readonly"})
+                self.assertTrue(tts.announce_turn_done(self.project))
+                self.assertEqual(
+                    parts.call_args_list[-1].args[0][1], {"kind": "clip", "name": "done"}
+                )
+                parts.reset_mock()
+                speak.reset_mock()
+                with patch.object(tts, "_render", return_value=[b"audio"]) as render, patch.object(
+                    tts, "_play_serialized"
+                ) as play:
+                    msg, level = tts.handle_command(self.project, "/tts-test", "")
+                    self.assertEqual(level, "info")
+                    render.assert_called_once()
+                    play.assert_called_once()
+                with patch.object(tts, "_render", return_value=[]):
+                    msg, level = tts.handle_command(self.project, "/tts-test", "")
+                    self.assertEqual(level, "warning")
+                msg, _ = tts.handle_command(self.project, "/tts-off", "")
+                self.assertFalse(tts.load_config(sdir)["enabled"])
+
+    def test_tts_gui_priority_suppresses_cli_broadcast(self) -> None:
+        from aigis_cli.native_agent import tts
+
+        sdir = tts.state_dir_for(self.project)
+        tts.handle_command(self.project, "/tts-on", "")
+        with patch.dict(os.environ, {"AIGIS_TERMINAL": "1", "AIGIS_GUI": "", "AIGIS_TTS_FORCE_CLI": ""}):
+            self.assertTrue(tts.gui_priority_active())
+            with patch.object(tts, "speak_parts") as parts, patch.object(tts, "speak") as speak:
+                self.assertFalse(tts.announce_turn_started(self.project, writable=True))
+                self.assertFalse(tts.announce_turn_done(self.project))
+                parts.assert_not_called()
+                speak.assert_not_called()
+                msg, level = tts.handle_command(self.project, "/tts-test", "")
+                self.assertIn("GUI", msg)
+                speak.assert_not_called()
+                msg, _ = tts.handle_command(self.project, "/tts-status", "")
+                self.assertIn("GUI 优先", msg)
+                # Config remains enabled for when the same project is used outside GUI.
+                self.assertTrue(tts.load_config(sdir)["enabled"])
+        with patch.dict(os.environ, {"AIGIS_TERMINAL": "1", "AIGIS_GUI": "1", "AIGIS_TTS_FORCE_CLI": "1"}):
+            self.assertFalse(tts.gui_priority_active())
+            with patch.object(tts, "speak_parts") as parts:
+                self.assertTrue(tts.announce_turn_started(self.project, writable=False))
+                parts.assert_called_once()
+
+    def test_cli_and_tui_tts_commands_and_turn_hooks(self) -> None:
+        from prompt_toolkit.formatted_text import fragment_list_to_text
+        from aigis_cli.native_agent import tts
+
+        clean_env = {"AIGIS_GUI": "", "AIGIS_TERMINAL": "", "AIGIS_TTS_FORCE_CLI": ""}
+        with patch.dict(os.environ, clean_env):
+            ui = self._make_tui()
+            ui._handle_line("/tts-status")
+            self.assertIn("语音播报：关闭", ui.model.plain_text(100))
+            ui._handle_line("/tts-on")
+            self.assertTrue(tts.load_config(tts.state_dir_for(self.project))["enabled"])
+            ui._handle_line("/tts-off")
+            self.assertFalse(tts.load_config(tts.state_dir_for(self.project))["enabled"])
+
+            session, _ = self.make_session([
+                response([{"type": "text", "text": "ok"}], deltas=[("text", "ok")])
+            ])
+            out, err = io.StringIO(), io.StringIO()
+            with patch.object(tts, "announce_turn_started") as started, patch.object(
+                tts, "announce_turn_done"
+            ) as done:
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    rc, _ = native_cli._run_prompt(
+                        session, native_cli._Printer(), "hi", interactive=False
+                    )
+            self.assertEqual(rc, 0)
+            started.assert_called_once()
+            done.assert_called_once()
+
+            err = io.StringIO()
+            session, _ = self.make_session([])
+            with contextlib.redirect_stderr(err), patch(
+                "builtins.input",
+                side_effect=["/tts-status", "/tts-on", "/tts-status", "/tts-off", "/quit"],
+            ):
+                native_cli._run_repl(
+                    {"session": session},
+                    native_cli._Printer(),
+                    ProviderConfig(base_url="http://example.test", model="fake-model"),
+                    lambda sid: session,
+                )
+            output = err.getvalue()
+            self.assertIn("语音播报：关闭", output)
+            self.assertIn("语音播报：开启", output)
+            self.assertFalse(tts.load_config(tts.state_dir_for(self.project))["enabled"])
 
     def test_tui_cli_dispatch_and_non_tty_error(self) -> None:
         out, err = io.StringIO(), io.StringIO()

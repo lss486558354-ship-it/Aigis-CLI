@@ -15,9 +15,13 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
+tts = ["edge-tts>=6.1", "pygame>=2.5"]
 
 [project.scripts]
 aigis = "aigis_cli.native_agent.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["aigis_cli*"]
+
+[tool.setuptools.package-data]
+"aigis_cli.native_agent" = ["audio/*.mp3", "audio/LICENSE"]

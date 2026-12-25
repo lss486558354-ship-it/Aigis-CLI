@@ -31,6 +31,7 @@ TOOL_RESULT = "tool_result"
 FILE_CHANGED = "file_changed"
 WRITE_REQUEST = "write_request"
 WRITE_APPROVAL = "write_approval"
+CONTEXT_COMPACTED = "context_compacted"
 ERROR = "error"
 
 

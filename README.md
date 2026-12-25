@@ -14,6 +14,7 @@ A standalone coding-agent CLI and full-screen TUI extracted from Aigis.
 - **交接**：`aigis handoff export` / `handoff check` 导出与核对交接文件。
 - **全屏 TUI**：类似 Claude Code / Codex 的交互界面，命令补全下拉框、`/resume` 等选择器、流式回答、工具卡片、审批条与状态栏；重定向/管道自动回退 plain 模式。
 - **自包含门禁运行时**：内置 MIT 许可的 LongRun 状态机/单轮写租约核心（`aigis_cli/_longrun/`），无需额外安装 LongRun 框架。
+- **语音播报（默认关闭）**：复用 LongRun TTS 模式（预生成固定片段 + 变量缓存、本地 TTS 优先 / edge-tts 降级、独立进程播放），只在每轮开始/结束播报；在 Aigis GUI 中优先使用 GUI 自己的播报，CLI TTS 不重复发声。
 - **兼容 Anthropic Messages API**：默认读取 `ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_API_KEY` / `ANTHROPIC_MODEL`，也支持 `--base-url`、`--model` 等参数。
 
 ## 安装
@@ -30,6 +31,15 @@ python -m venv .venv
 ```powershell
 .\.venv\Scripts\python.exe -m pip install pytest
 ```
+
+语音播报（可选，默认关闭；缺少依赖不会影响门禁和任务，但预生成片段以外的合成需要）：
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install edge-tts pygame
+# 或者：.\.venv\Scripts\python.exe -m pip install -e ".[tts]"
+```
+
+TTS 配置保存在 `<项目>/.aigis/tts.json`（默认 `enabled: false`），项目名缓存与试听音频在 `<项目>/.aigis/tts_cache/`。预生成固定片段可离线播放；项目名等变量优先调用本地 `tts_local.py`（若提供），否则调用 edge-tts（需要可访问外网）。如果需要在 Aigis GUI 的终端里强制使用 CLI 播报，可设置 `AIGIS_TTS_FORCE_CLI=1`。
 
 也可以直接安装为可编辑包并使用 `aigis` 命令：
 
@@ -82,7 +92,13 @@ aigis --base-url https://api.example.com --model your-model --project-root .
 | 命令 | 说明 |
 |---|---|
 | `/help` | 命令列表 |
-| `/status` | 项目、模型、轮次、读写状态与待确认请求 |
+| `/status` | 项目、模型、轮次、读写状态、语音与待确认请求 |
+| `/compact [比例]` | 查看上下文或设置自动压缩比例（如 `80%`） |
+| `/tts-on` / `/tts-off` | 开关语音播报（默认关闭） |
+| `/tts-test` / `/tts-status` | 试听 / 查看音色、语速、音调与播报通道 |
+| `/tts-voice <名字>` | 切换音色（`xiaoxiao` / `yunxi` / `yunyang` / `yunjian` / `xiaoyi`） |
+| `/tts-rate <±N%>` | 设置语速，例如 `-10%` |
+| `/tts-pitch <±NHz>` | 设置音调，例如 `+20Hz` |
 | `/yes` / `/no` | 批准写入请求（仅授权下一轮）/ 保持只读 |
 | `/changes` | 查看变更编号 |
 | `/diff [编号]` | 查看差异 |
@@ -117,7 +133,7 @@ aigis handoff check
 
 ## 第三方代码
 
-`aigis_cli/_longrun/` 包含从 Agent-LongRun-Framework 抽取的 MIT 许可运行时核心，详见 `THIRD_PARTY_NOTICES.md` 与 `aigis_cli/_longrun/LICENSE`。
+`aigis_cli/_longrun/` 包含从 Agent-LongRun-Framework 抽取的 MIT 许可运行时核心；`aigis_cli/native_agent/tts.py` 与 `audio/` 复用其 MIT 许可的 TTS 模式与预生成片段。详见 `THIRD_PARTY_NOTICES.md`、`aigis_cli/_longrun/LICENSE` 与 `aigis_cli/native_agent/audio/LICENSE`。
 
 ## 安全边界
 
